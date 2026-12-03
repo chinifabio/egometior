@@ -1,7 +1,22 @@
-use aya::{maps::HashMap, programs::TracePoint, EbpfLoader};
+mod app;
+mod ui;
+
+use std::fs;
+use std::io::stdout;
+use std::time::{Duration, Instant};
+
+use aya::maps::{HashMap, MapData};
+use aya::programs::TracePoint;
+use aya::EbpfLoader;
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
+    MouseButton, MouseEventKind,
+};
+use crossterm::execute;
 use egometior_common::IoKey;
-use std::{fs, time::Duration};
-use tokio::time;
+use ratatui::DefaultTerminal;
+
+use crate::app::{App, SortColumn};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -20,41 +35,130 @@ async fn main() -> anyhow::Result<()> {
     program.attach("syscalls", "sys_enter_write")?;
 
     let mut io_stats: HashMap<_, IoKey, u64> = HashMap::try_from(bpf.map_mut("IO_STATS").unwrap())?;
-    let mut interval = time::interval(Duration::from_secs(2));
 
-    println!("Tracing avviato (PID tracer: {}). Ctrl+C per uscire.", my_pid);
+    let original_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = execute!(stdout(), DisableMouseCapture);
+        ratatui::restore();
+        original_hook(info);
+    }));
+
+    let mut terminal = ratatui::init();
+    if let Err(err) = execute!(stdout(), EnableMouseCapture) {
+        ratatui::restore();
+        return Err(err.into());
+    }
+
+    let result = run_tui(&mut terminal, &mut io_stats, my_pid);
+
+    let _ = execute!(stdout(), DisableMouseCapture);
+    ratatui::restore();
+    result
+}
+
+fn run_tui(
+    terminal: &mut DefaultTerminal,
+    io_stats: &mut HashMap<&mut MapData, IoKey, u64>,
+    tracer_pid: u32,
+) -> anyhow::Result<()> {
+    let mut app = App::new(tracer_pid);
+    let sample_interval = Duration::from_secs(1);
+    let mut last_sample = Instant::now();
+
+    terminal.draw(|f| ui::render(f, &mut app))?;
 
     loop {
-        interval.tick().await;
-        println!("--- Snapshot I/O (write) ---");
+        let timeout = sample_interval
+            .saturating_sub(last_sample.elapsed())
+            .min(Duration::from_millis(50));
 
-        // Raccolgo le chiavi per poi rimuoverle o leggerne il delta
-        let keys: Vec<IoKey> = io_stats.keys().filter_map(Result::ok).collect();
-
-        for key in keys {
-            if let Ok(bytes) = io_stats.get(&key, 0) {
-                if bytes == 0 {
-                    continue;
+        if event::poll(timeout)? {
+            let mut dirty = false;
+            match event::read()? {
+                Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
+                    KeyCode::Char('q') | KeyCode::Esc => break,
+                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => break,
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        app.select_prev();
+                        dirty = true;
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        app.select_next();
+                        dirty = true;
+                    }
+                    KeyCode::Char('c') => {
+                        app.clear();
+                        dirty = true;
+                    }
+                    KeyCode::Char(c @ '1'..='5') => {
+                        let idx = (c as usize) - ('1' as usize);
+                        app.sort_by(SortColumn::ALL[idx]);
+                        dirty = true;
+                    }
+                    _ => {}
+                },
+                Event::Mouse(mouse) => match mouse.kind {
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        if app.handle_header_click(mouse.column, mouse.row) {
+                            dirty = true;
+                        }
+                    }
+                    MouseEventKind::ScrollUp => {
+                        app.select_prev();
+                        dirty = true;
+                    }
+                    MouseEventKind::ScrollDown => {
+                        app.select_next();
+                        dirty = true;
+                    }
+                    _ => {}
+                },
+                Event::Resize(_, _) => {
+                    dirty = true;
                 }
+                _ => {}
+            }
 
-                // Risolvo il nome del processo e il target dell'FD da /proc
-                let comm = fs::read_to_string(format!("/proc/{}/comm", key.pid))
-                    .unwrap_or_else(|_| "unknown".into())
-                    .trim()
-                    .to_string();
-
-                let fd_target = fs::read_link(format!("/proc/{}/fd/{}", key.pid, key.fd))
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|_| "closed/unknown".into());
-
-                println!(
-                    "PID: {:<6} ({:<15}) | FD: {:<3} | Bytes: {:<10} | Target: {}",
-                    key.pid, comm, key.fd, bytes, fd_target
-                );
-
-                // Rimuovo la chiave per azzerare il delta al prossimo tick senza accumulare processi terminati
-                let _ = io_stats.remove(&key);
+            if dirty {
+                terminal.draw(|f| ui::render(f, &mut app))?;
             }
         }
+
+        let elapsed = last_sample.elapsed();
+        if elapsed >= sample_interval {
+            sample_bpf_map(io_stats, &mut app, elapsed.as_secs_f64());
+            last_sample = Instant::now();
+            terminal.draw(|f| ui::render(f, &mut app))?;
+        }
     }
+
+    Ok(())
+}
+
+fn sample_bpf_map(
+    io_stats: &mut HashMap<&mut MapData, IoKey, u64>,
+    app: &mut App,
+    elapsed_secs: f64,
+) {
+    let keys: Vec<IoKey> = io_stats.keys().filter_map(Result::ok).collect();
+    let mut samples = Vec::with_capacity(keys.len());
+
+    for key in keys {
+        if let Ok(bytes) = io_stats.get(&key, 0) {
+            let _ = io_stats.remove(&key);
+            if bytes == 0 {
+                continue;
+            }
+            let comm = fs::read_to_string(format!("/proc/{}/comm", key.pid))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let target = fs::read_link(format!("/proc/{}/fd/{}", key.pid, key.fd))
+                .ok()
+                .map(|p| p.display().to_string());
+            samples.push((key, bytes, comm, target));
+        }
+    }
+
+    app.apply_samples(samples, elapsed_secs);
 }
